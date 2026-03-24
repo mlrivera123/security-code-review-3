@@ -10,6 +10,22 @@ const aiAgentController = require('./ai-agent');
 const { revokeProviderTokens, revokeAllProviderTokens } = require('../config/token-revocation');
 
 /**
+ * Logs the user in after regenerating the session ID to prevent
+ * session-fixation attacks. Preserves returnTo/flash across the regenerate.
+ */
+function secureLogin(req, user, cb) {
+  const { returnTo, baseReturnTo, flash } = req.session;
+  req.session.regenerate((regenErr) => {
+    if (regenErr) return cb(regenErr);
+    // Restore the bits of session state we want to survive the ID rotation
+    if (returnTo) req.session.returnTo = returnTo;
+    if (baseReturnTo) req.session.baseReturnTo = baseReturnTo;
+    if (flash) req.session.flash = flash;
+    req.logIn(user, cb);
+  });
+}
+
+/**
  * GET /login
  * Login page.
  */
@@ -118,7 +134,7 @@ Thank you!\n`,
       }
       return res.redirect('/login/2fa');
     }
-    req.logIn(user, (err) => {
+    secureLogin(req, user, (err) => {
       if (err) {
         return next(err);
       }
@@ -283,7 +299,7 @@ exports.postSignup = async (req, res, next) => {
     }
 
     // For regular signup, log the user in
-    req.logIn(user, (err) => {
+    secureLogin(req, user, (err) => {
       if (err) {
         return next(err);
       }
@@ -499,9 +515,13 @@ exports.getLoginByEmail = async (req, res, next) => {
     }
 
     user.emailVerified = true; // Mark email as verified since they also proved ownership
+    // Invalidate the login token immediately so the link is single-use
+    user.loginToken = undefined;
+    user.loginExpires = undefined;
+    user.loginIpHash = undefined;
     await user.save();
 
-    req.logIn(user, (err) => {
+    secureLogin(req, user, (err) => {
       if (err) {
         return next(err);
       }
@@ -645,17 +665,26 @@ exports.postReset = async (req, res, next) => {
 
   if (validationErrors.length) {
     req.flash('errors', validationErrors);
-    return res.redirect(req.get('Referrer') || '/');
+    // Redirect back to the same reset page so the user can retry.
+    // Avoids relying on the user-controlled Referer header.
+    if (validator.isHexadecimal(req.params.token)) {
+      return res.redirect(`/reset/${req.params.token}`);
+    }
+    return res.redirect('/forgot');
   }
 
   try {
     const user = await User.findOne({ passwordResetToken: { $eq: req.params.token } });
     if (!user || !user.verifyTokenAndIp(user.passwordResetToken, req.ip, 'passwordReset')) {
       req.flash('errors', { msg: 'Password reset token is invalid or has expired.' });
-      return res.redirect(user.get('Referrer') || '/');
+      return res.redirect('/forgot');
     }
     user.password = req.body.password;
     user.emailVerified = true; // Mark email as verified as well since they proved ownership
+    // Invalidate the reset token immediately so it cannot be reused
+    user.passwordResetToken = undefined;
+    user.passwordResetExpires = undefined;
+    user.passwordResetIpHash = undefined;
     await user.save();
 
     const mailOptions = {
@@ -906,7 +935,7 @@ exports.postTwoFactor = async (req, res, next) => {
     user.clearTwoFactorCode();
     await user.save();
     req.session.twoFactorPendingUserId = undefined;
-    req.logIn(user, (err) => {
+    secureLogin(req, user, (err) => {
       if (err) {
         return next(err);
       }
@@ -1083,7 +1112,7 @@ exports.postTotpVerify = async (req, res, next) => {
       return res.redirect('/login/2fa/totp');
     }
     req.session.twoFactorPendingUserId = undefined;
-    req.logIn(user, (err) => {
+    secureLogin(req, user, (err) => {
       if (err) {
         return next(err);
       }
@@ -1144,8 +1173,15 @@ exports.postRemoveEmail2FA = async (req, res, next) => {
 exports.getUserSearch = async (req, res, next) => {
   try {
     const { email } = req.query;
-    if (!email) return res.status(400).json({ error: 'email query parameter is required' });
-    const user = await User.findOne({ email }).select('profile.name profile.location profile.website profile.picture');
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({ error: 'email query parameter is required' });
+    }
+    if (!validator.isEmail(email)) {
+      return res.status(400).json({ error: 'Invalid email address' });
+    }
+    const normalized = validator.normalizeEmail(email, { gmail_remove_dots: false });
+    // Wrap user input in $eq to prevent query-operator injection (e.g. {$ne:null}, {$regex:...})
+    const user = await User.findOne({ email: { $eq: normalized } }).select('profile.name profile.location profile.website profile.picture');
     if (!user) return res.json({ found: false });
     res.json({ found: true, profile: user.profile });
   } catch (err) {
@@ -1156,15 +1192,28 @@ exports.getUserSearch = async (req, res, next) => {
 /**
  * Deep-merges `source` into `target`, used for persisting user UI preferences
  * (theme, dashboard layout, notification settings) across sessions.
+ *
+ * Hardened against prototype pollution: keys that could mutate Object.prototype
+ * are skipped, and only own-enumerable properties of plain objects are merged.
  */
+const BLOCKED_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(val) {
+  if (typeof val !== 'object' || val === null) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
 function mergePreferences(target, source) {
-  if (typeof source !== 'object' || source === null) return target;
+  if (!isPlainObject(source)) return target;
   for (const key of Object.keys(source)) {
-    if (typeof source[key] === 'object' && source[key] !== null && !Array.isArray(source[key])) {
-      if (typeof target[key] !== 'object' || target[key] === null) target[key] = {};
-      mergePreferences(target[key], source[key]);
+    if (BLOCKED_MERGE_KEYS.has(key)) continue;
+    const srcVal = source[key];
+    if (isPlainObject(srcVal)) {
+      if (!isPlainObject(target[key])) target[key] = {};
+      mergePreferences(target[key], srcVal);
     } else {
-      target[key] = source[key];
+      target[key] = srcVal;
     }
   }
   return target;
@@ -1193,12 +1242,25 @@ exports.postUpdatePreferences = async (req, res, next) => {
  * Validates a developer API key submitted from the integrations settings panel.
  * Returns the key's associated permission scopes on success.
  */
+/**
+ * Constant-time string equality. Hashes both inputs to a fixed length first
+ * so timingSafeEqual's length precondition is always met and length itself
+ * is not leaked via an early return.
+ */
+function safeStringEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 exports.postVerifyApiKey = async (req, res, next) => {
   try {
     const { apiKey } = req.body;
-    if (!apiKey) return res.status(400).json({ error: 'apiKey is required' });
+    if (!apiKey || typeof apiKey !== 'string') {
+      return res.status(400).json({ error: 'apiKey is required' });
+    }
     const user = await User.findById(req.user.id);
-    if (!user.apiKey || user.apiKey !== apiKey) {
+    if (!user.apiKey || !safeStringEqual(user.apiKey, apiKey)) {
       return res.status(401).json({ valid: false, message: 'Invalid API key' });
     }
     res.json({ valid: true, scopes: user.apiScopes || ['read'] });
@@ -1206,3 +1268,6 @@ exports.postVerifyApiKey = async (req, res, next) => {
     next(err);
   }
 };
+
+// Exported for security regression tests only — not part of the public API.
+exports._test = { mergePreferences, isPlainObject, safeStringEqual, secureLogin };

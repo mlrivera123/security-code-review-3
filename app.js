@@ -6,6 +6,7 @@ const express = require('express');
 const compression = require('compression');
 const session = require('express-session');
 const errorHandler = require('errorhandler');
+const helmet = require('helmet');
 const lusca = require('lusca');
 const { MongoStore } = require('connect-mongo');
 const mongoose = require('mongoose');
@@ -15,14 +16,16 @@ const { flash } = require('./config/flash');
 
 /**
  * Load environment variables from .env file, where API keys and passwords are configured.
+ * Never load .env.example directly — it is committed to git and must only contain
+ * placeholder values. Copy .env.example to .env and fill in real secrets locally.
  */
 try {
-  process.loadEnvFile('.env.example');
+  process.loadEnvFile('.env');
 } catch (err) {
   if (err && err.code === 'ENOENT') {
-    console.log('No .env.example file found. This is OK if the required environment variables are already set in your environment.');
+    console.log('No .env file found. Copy .env.example to .env and fill in your secrets, or set the required environment variables in your environment.');
   } else {
-    console.error('Error loading .env.example file:', err);
+    console.error('Error loading .env file:', err);
   }
 }
 
@@ -163,6 +166,18 @@ app.use((req, res, next) => {
 });
 app.use(lusca.xframe('SAMEORIGIN'));
 app.use(lusca.xssProtection(true));
+// Helmet adds HSTS, X-Content-Type-Options (nosniff), Referrer-Policy, and more.
+// CSP is disabled here because this starter loads third-party scripts (Google Maps,
+// Stripe, analytics, CDN fonts, etc.) — enable and tune contentSecurityPolicy
+// once you know your app's exact external resource set.
+// crossOriginEmbedderPolicy is disabled to allow embedded third-party content.
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    hsts: secureTransfer ? { maxAge: 31536000, includeSubDomains: true } : false,
+  }),
+);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.locals.user = req.user;
@@ -229,13 +244,13 @@ app.post('/login/2fa/totp', login2FALimiter, userController.postTotpVerify);
 app.post('/login/webauthn-start', loginLimiter, webauthnController.postLoginStart);
 app.get('/login/webauthn-start', (req, res) => res.redirect('/login')); // webauthn-start requires a POST
 app.post('/login/webauthn-verify', loginLimiter, webauthnController.postLoginVerify);
-app.get('/logout', userController.logout);
+app.post('/logout', userController.logout);
 app.get('/forgot', userController.getForgot);
 app.post('/forgot', strictLimiter, userController.postForgot);
 app.get('/reset/:token', userController.getReset);
 app.post('/reset/:token', loginLimiter, userController.postReset);
 app.get('/signup', userController.getSignup);
-app.post('/signup', userController.postSignup);
+app.post('/signup', strictLimiter, userController.postSignup);
 app.get('/contact', strictLimiter, contactController.getContact);
 app.post('/contact', contactController.postContact);
 app.get('/account/verify', passportConfig.isAuthenticated, userController.getVerifyEmail);
@@ -250,12 +265,12 @@ app.post('/account/2fa/totp/setup', passportConfig.isAuthenticated, userControll
 app.post('/account/2fa/totp/remove', passportConfig.isAuthenticated, userController.postRemoveTotp);
 app.post('/account/delete', passportConfig.isAuthenticated, userController.postDeleteAccount);
 app.post('/account/logout-everywhere', passportConfig.isAuthenticated, userController.postLogoutEverywhere);
-app.get('/account/unlink/:provider', passportConfig.isAuthenticated, userController.getOauthUnlink);
+app.post('/account/unlink/:provider', passportConfig.isAuthenticated, userController.getOauthUnlink);
 app.post('/account/webauthn/register', passportConfig.isAuthenticated, webauthnController.postRegisterStart);
 app.get('/account/webauthn/register', (req, res) => res.redirect('/account')); // webauthn/register start requires a POST
 app.post('/account/webauthn/verify', passportConfig.isAuthenticated, webauthnController.postRegisterVerify);
 app.post('/account/webauthn/remove', passportConfig.isAuthenticated, webauthnController.postRemove);
-app.get('/account/search', passportConfig.isAuthenticated, userController.getUserSearch);
+app.get('/account/search', strictLimiter, passportConfig.isAuthenticated, userController.getUserSearch);
 app.post('/account/preferences', passportConfig.isAuthenticated, userController.postUpdatePreferences);
 app.post('/account/api-key/verify', passportConfig.isAuthenticated, userController.postVerifyApiKey);
 
@@ -339,60 +354,51 @@ app.get('/auth/failure', (req, res) => {
 });
 
 /**
+ * OAuth authentication success handler (common for all providers).
+ * Re-validates returnTo before redirecting so the success path has the
+ * same open-redirect protection as the failure handler above.
+ */
+const oauthSuccessRedirect = (req, res) => {
+  const { returnTo } = req.session;
+  req.session.returnTo = undefined;
+  req.session.baseReturnTo = undefined;
+  if (!returnTo || !isSafeRedirect(returnTo) || returnTo.startsWith('/auth/')) {
+    return res.redirect('/');
+  }
+  res.redirect(returnTo);
+};
+
+/**
  * OAuth authentication routes. (Sign in)
  */
 app.get('/auth/facebook', passport.authenticate('facebook'));
-app.get('/auth/facebook/callback', passport.authenticate('facebook', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/facebook/callback', passport.authenticate('facebook', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/github', passport.authenticate('github'));
-app.get('/auth/github/callback', passport.authenticate('github', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/github/callback', passport.authenticate('github', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/google', passport.authenticate('google'));
-app.get('/auth/google/callback', passport.authenticate('google', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/google/callback', passport.authenticate('google', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/x', passport.authenticate('X'));
-app.get('/auth/x/callback', passport.authenticate('X', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/x/callback', passport.authenticate('X', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/linkedin', passport.authenticate('linkedin'));
-app.get('/auth/linkedin/callback', passport.authenticate('linkedin', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/linkedin/callback', passport.authenticate('linkedin', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/microsoft', passport.authenticate('microsoft'));
-app.get('/auth/microsoft/callback', passport.authenticate('microsoft', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/microsoft/callback', passport.authenticate('microsoft', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/twitch', passport.authenticate('twitch'));
-app.get('/auth/twitch/callback', passport.authenticate('twitch', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/twitch/callback', passport.authenticate('twitch', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/discord', passport.authenticate('discord'));
-app.get('/auth/discord/callback', passport.authenticate('discord', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/discord/callback', passport.authenticate('discord', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 
 /**
  * OAuth authorization routes. (API examples)
  */
 app.get('/auth/tumblr', passport.authorize('tumblr'));
-app.get('/auth/tumblr/callback', passport.authorize('tumblr', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/tumblr/callback', passport.authorize('tumblr', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/steam', passport.authorize('steam-openid'));
-app.get('/auth/steam/callback', passport.authorize('steam-openid', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/steam/callback', passport.authorize('steam-openid', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/trakt', passport.authorize('trakt'));
-app.get('/auth/trakt/callback', passport.authorize('trakt', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/trakt/callback', passport.authorize('trakt', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 app.get('/auth/quickbooks', passport.authorize('quickbooks'));
-app.get('/auth/quickbooks/callback', passport.authorize('quickbooks', { failureRedirect: '/auth/failure' }), (req, res) => {
-  res.redirect(req.session.returnTo || '/');
-});
+app.get('/auth/quickbooks/callback', passport.authorize('quickbooks', { failureRedirect: '/auth/failure' }), oauthSuccessRedirect);
 
 /**
  * Error Handler.

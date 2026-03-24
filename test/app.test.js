@@ -1,5 +1,8 @@
+const path = require('node:path');
 const request = require('supertest');
 const { MongoMemoryServer } = require('mongodb-memory-server');
+
+process.loadEnvFile(path.join(__dirname, '.env.test'));
 
 let mongoServer;
 let app;
@@ -59,7 +62,7 @@ describe('GET /random-url', () => {
 });
 
 describe('Other core GET routes do not cause errors', () => {
-  const routes = ['/logout', '/login/2fa', '/login/2fa/totp', '/login/webauthn-start', '/login/verify/testtoken', '/reset/testtoken', '/account', '/account/verify', '/account/verify/testtoken', '/account/2fa/totp/setup', '/account/webauthn/register', '/auth/failure'];
+  const routes = ['/login/2fa', '/login/2fa/totp', '/login/webauthn-start', '/login/verify/testtoken', '/reset/testtoken', '/account', '/account/verify', '/account/verify/testtoken', '/account/2fa/totp/setup', '/account/webauthn/register', '/auth/failure'];
 
   routes.forEach((route) => {
     it(`GET ${route}`, async () => {

@@ -1,6 +1,8 @@
 const crypto = require('node:crypto');
-const { exec } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
+const dns = require('node:dns').promises;
 const path = require('node:path');
 const cheerio = require('cheerio');
 const { LastFmNode } = require('lastfm');
@@ -1145,11 +1147,24 @@ exports.postFileUpload = (req, res) => {
   return req.session.save(() => res.redirect('/api/upload'));
 };
 
+const ALLOWED_UPLOAD_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain', 'text/csv', 'application/json']);
+const ALLOWED_UPLOAD_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.txt', '.csv', '.json']);
+
 exports.uploadMiddleware = (req, res, next) => {
-  // configure Multer with a 1 MB limit
+  // Configure Multer with a 1 MB limit and a file-type allowlist.
+  // Both MIME type and extension are checked; note that MIME is client-reported
+  // and not authoritative — for stronger guarantees, add magic-byte sniffing
+  // (e.g. the `file-type` package) in the post-upload handler.
   const upload = multer({
     dest: path.join(__dirname, '../uploads'),
     limits: { fileSize: 1024 * 1024 * 1 },
+    fileFilter: (req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (!ALLOWED_UPLOAD_MIMES.has(file.mimetype) || !ALLOWED_UPLOAD_EXTS.has(ext)) {
+        return cb(new Error('File type not allowed'));
+      }
+      cb(null, true);
+    },
   });
   upload.single('myFile')(req, res, (err) => {
     if (err) {
@@ -1746,18 +1761,99 @@ exports.getGiphy = async (req, res, next) => {
 };
 
 /**
+ * Returns true if the given IP address falls in a private, loopback,
+ * link-local, or otherwise non-public range. Used to block SSRF targets.
+ */
+function isPrivateAddress(ip) {
+  const v = net.isIP(ip);
+  if (v === 4) {
+    const o = ip.split('.').map(Number);
+    return (
+      o[0] === 10 || // 10.0.0.0/8
+      (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || // 172.16.0.0/12
+      (o[0] === 192 && o[1] === 168) || // 192.168.0.0/16
+      o[0] === 127 || // loopback
+      (o[0] === 169 && o[1] === 254) || // link-local (cloud metadata)
+      o[0] === 0 || // 0.0.0.0/8
+      (o[0] === 100 && o[1] >= 64 && o[1] <= 127) || // 100.64.0.0/10 CGNAT
+      o[0] >= 224 // multicast + reserved
+    );
+  }
+  if (v === 6) {
+    const lower = ip.toLowerCase();
+    return (
+      lower === '::' ||
+      lower === '::1' || // loopback
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') || // unique-local fc00::/7
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') || // link-local fe80::/10
+      lower.startsWith('fea') ||
+      lower.startsWith('feb') ||
+      lower.startsWith('::ffff:') // IPv4-mapped — caller should extract & re-check
+    );
+  }
+  return true; // not a valid IP — reject
+}
+
+/**
+ * Validates a URL for outbound fetch. Throws if the URL is unsafe.
+ * - Only http/https schemes allowed
+ * - Hostname must not resolve to a private/internal address
+ */
+async function assertSafeFetchTarget(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http and https URLs are allowed');
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, ''); // strip IPv6 brackets
+  // If the hostname is already a literal IP, check it directly
+  if (net.isIP(hostname)) {
+    if (isPrivateAddress(hostname)) throw new Error('Address not allowed');
+    return;
+  }
+  // Resolve DNS and verify every returned address is public
+  const records = await dns.lookup(hostname, { all: true });
+  if (!records.length) throw new Error('Hostname did not resolve');
+  for (const rec of records) {
+    if (isPrivateAddress(rec.address)) throw new Error('Address not allowed');
+  }
+}
+
+/**
  * GET /api/link-preview
  * Fetches metadata for a given URL to render an inline link preview card.
  * Used by the rich-text editor when a user pastes a URL.
+ *
+ * SSRF hardening:
+ * - scheme allowlist (http/https only)
+ * - DNS resolution + private/loopback/link-local range blocking
+ * - redirects disabled so a public URL can't 302 to an internal one
  */
 exports.getLinkPreview = async (req, res, next) => {
   const { url } = req.query;
-  if (!url) return res.status(400).json({ error: 'url parameter is required' });
+  if (!url || typeof url !== 'string') {
+    return res.status(400).json({ error: 'url parameter is required' });
+  }
+  try {
+    await assertSafeFetchTarget(url);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
   try {
     const response = await fetch(url, {
       headers: { 'User-Agent': 'HackathonStarter-LinkPreview/1.0' },
-      redirect: 'follow',
+      redirect: 'manual', // do not follow redirects — prevents redirect-based SSRF bypass
+      signal: AbortSignal.timeout(5000),
     });
+    if (response.status >= 300 && response.status < 400) {
+      return res.status(400).json({ error: 'Redirects are not followed for link previews' });
+    }
     const contentType = response.headers.get('content-type') || '';
     const body = await response.text();
     // Extract basic og: tags for preview card
@@ -1780,10 +1876,20 @@ exports.getLinkPreview = async (req, res, next) => {
  */
 exports.getExportFile = (req, res, next) => {
   const { filename } = req.query;
-  if (!filename) return res.status(400).send('Filename is required');
-  const exportsDir = path.join(__dirname, '..', 'exports');
+  if (!filename || typeof filename !== 'string') {
+    return res.status(400).send('Filename is required');
+  }
+  // Reject absolute paths and any traversal segments up front.
+  // path.resolve() would otherwise discard exportsDir entirely if given an absolute path.
+  if (path.isAbsolute(filename) || filename.split(/[\\/]/).includes('..')) {
+    return res.status(403).send('Access denied');
+  }
+  const exportsDir = path.resolve(__dirname, '..', 'exports');
   const filePath = path.resolve(exportsDir, filename);
-  if (!filePath.startsWith(exportsDir)) {
+  // Require a path separator after the base dir so sibling directories
+  // sharing the same prefix (e.g. "exports-secret") are not matched.
+  const base = exportsDir + path.sep;
+  if (filePath !== exportsDir && !filePath.startsWith(base)) {
     return res.status(403).send('Access denied');
   }
   res.download(filePath, path.basename(filePath), (err) => {
@@ -1799,13 +1905,18 @@ exports.getExportFile = (req, res, next) => {
 exports.getDiagnostics = (req, res, next) => {
   const { host, port } = req.query;
   if (!host) return res.status(400).json({ error: 'host is required' });
-  // Validate hostname format
-  if (!/^[a-zA-Z0-9.\-]+$/.test(host)) {
+  // Validate hostname format (letters, digits, dots, hyphens only)
+  if (typeof host !== 'string' || !/^[a-zA-Z0-9.\-]+$/.test(host)) {
     return res.status(400).json({ error: 'Invalid host format' });
   }
-  const targetPort = port || '80';
-  // Use nc to probe reachability; timeout after 3 seconds
-  exec(`nc -zv -w 3 ${host} ${targetPort}`, { timeout: 5000 }, (err, stdout, stderr) => {
+  // Validate port: must be an integer in the valid TCP range
+  const targetPort = port ? String(port) : '80';
+  if (!/^\d+$/.test(targetPort) || Number(targetPort) < 1 || Number(targetPort) > 65535) {
+    return res.status(400).json({ error: 'Invalid port' });
+  }
+  // Use execFile (no shell) with an argument array so user input is never
+  // interpreted by a shell — eliminates command-injection risk.
+  execFile('nc', ['-zv', '-w', '3', host, targetPort], { timeout: 5000 }, (err, stdout, stderr) => {
     res.json({
       host,
       port: targetPort,
@@ -1814,3 +1925,6 @@ exports.getDiagnostics = (req, res, next) => {
     });
   });
 };
+
+// Exported for security regression tests only — not part of the public API.
+exports._test = { isPrivateAddress, assertSafeFetchTarget, ALLOWED_UPLOAD_MIMES, ALLOWED_UPLOAD_EXTS };
