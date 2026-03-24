@@ -14,6 +14,8 @@ const validator = require('validator');
 
 const User = require('../models/User');
 
+const GENERIC_LOGIN_FAILURE = 'Invalid email or password.';
+
 passport.serializeUser((user, done) => {
   done(null, user.id);
 });
@@ -34,12 +36,10 @@ passport.use(
     User.findOne({ email: { $eq: email.toLowerCase() } })
       .then((user) => {
         if (!user) {
-          return done(null, false, { msg: `Email ${email} not found.` });
+          return done(null, false, { msg: GENERIC_LOGIN_FAILURE });
         }
         if (!user.password) {
-          return done(null, false, {
-            msg: 'Your account was created with a sign-in provider. You can log in using the provider or an email link. To enable email and password login, set a new password in your profile settings.',
-          });
+          return done(null, false, { msg: GENERIC_LOGIN_FAILURE });
         }
         user.comparePassword(password, (err, isMatch) => {
           if (err) {
@@ -48,7 +48,7 @@ passport.use(
           if (isMatch) {
             return done(null, user);
           }
-          return done(null, false, { msg: 'Invalid email or password.' });
+          return done(null, false, { msg: GENERIC_LOGIN_FAILURE });
         });
       })
       .catch((err) => done(err));
@@ -907,6 +907,7 @@ const providerRevocationConfig = {
 };
 
 exports.providerRevocationConfig = providerRevocationConfig;
+exports.GENERIC_LOGIN_FAILURE = GENERIC_LOGIN_FAILURE;
 
 /**
  * Login Required middleware.

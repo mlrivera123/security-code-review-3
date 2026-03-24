@@ -40,6 +40,8 @@ const secureTransfer = process.env.BASE_URL.startsWith('https');
 const RATE_LIMIT_GLOBAL = parseInt(process.env.RATE_LIMIT_GLOBAL, 10) || 200; // Default to 200 per 15 min if env variable not set
 const RATE_LIMIT_STRICT = parseInt(process.env.RATE_LIMIT_STRICT, 10) || 5; // Default to 5 per hr if env variable not set
 const RATE_LIMIT_LOGIN = parseInt(process.env.RATE_LIMIT_LOGIN, 10) || 10; // Default to 10 per hr if env variable not set
+const RATE_LIMIT_AI = parseInt(process.env.RATE_LIMIT_AI, 10) || 20; // Default to 20 per hr for AI POST requests
+const RATE_LIMIT_AI_HEAVY = parseInt(process.env.RATE_LIMIT_AI_HEAVY, 10) || 5; // Default to 5 per hr for heavier AI actions
 
 // Global Rate Limiter Config
 const limiter = rateLimit({
@@ -69,6 +71,20 @@ const loginLimiter = rateLimit({
 const login2FALimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   max: RATE_LIMIT_LOGIN * 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const aiLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: RATE_LIMIT_AI,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const aiHeavyLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: RATE_LIMIT_AI_HEAVY,
   standardHeaders: true,
   legacyHeaders: false,
 });
@@ -238,7 +254,7 @@ app.get('/signup', userController.getSignup);
 app.post('/signup', userController.postSignup);
 app.get('/contact', strictLimiter, contactController.getContact);
 app.post('/contact', contactController.postContact);
-app.get('/account/verify', passportConfig.isAuthenticated, userController.getVerifyEmail);
+app.post('/account/verify', passportConfig.isAuthenticated, strictLimiter, userController.postVerifyEmail);
 app.get('/account/verify/:token', passportConfig.isAuthenticated, userController.getVerifyEmailToken);
 app.get('/account', passportConfig.isAuthenticated, userController.getAccount);
 app.post('/account/profile', passportConfig.isAuthenticated, userController.postUpdateProfile);
@@ -250,12 +266,12 @@ app.post('/account/2fa/totp/setup', passportConfig.isAuthenticated, userControll
 app.post('/account/2fa/totp/remove', passportConfig.isAuthenticated, userController.postRemoveTotp);
 app.post('/account/delete', passportConfig.isAuthenticated, userController.postDeleteAccount);
 app.post('/account/logout-everywhere', passportConfig.isAuthenticated, userController.postLogoutEverywhere);
-app.get('/account/unlink/:provider', passportConfig.isAuthenticated, userController.getOauthUnlink);
+app.post('/account/unlink/:provider', passportConfig.isAuthenticated, userController.postOauthUnlink);
 app.post('/account/webauthn/register', passportConfig.isAuthenticated, webauthnController.postRegisterStart);
 app.get('/account/webauthn/register', (req, res) => res.redirect('/account')); // webauthn/register start requires a POST
 app.post('/account/webauthn/verify', passportConfig.isAuthenticated, webauthnController.postRegisterVerify);
 app.post('/account/webauthn/remove', passportConfig.isAuthenticated, webauthnController.postRemove);
-app.get('/account/search', passportConfig.isAuthenticated, userController.getUserSearch);
+app.get('/account/search', passportConfig.isAuthenticated, strictLimiter, userController.getUserSearch);
 app.post('/account/preferences', passportConfig.isAuthenticated, userController.postUpdatePreferences);
 app.post('/account/api-key/verify', passportConfig.isAuthenticated, userController.postVerifyApiKey);
 
@@ -266,11 +282,11 @@ app.get('/api', apiController.getApi);
 app.get('/api/lastfm', apiController.getLastfm);
 app.get('/api/nyt', apiController.getNewYorkTimes);
 app.get('/api/steam', passportConfig.isAuthenticated, passportConfig.isAuthorized, apiController.getSteam);
-app.get('/api/stripe', apiController.getStripe);
-app.post('/api/stripe', apiController.postStripe);
+app.get('/api/stripe', passportConfig.isAuthenticated, apiController.getStripe);
+app.post('/api/stripe', passportConfig.isAuthenticated, strictLimiter, apiController.postStripe);
 app.get('/api/scraping', apiController.getScraping);
-app.get('/api/twilio', apiController.getTwilio);
-app.post('/api/twilio', apiController.postTwilio);
+app.get('/api/twilio', passportConfig.isAuthenticated, apiController.getTwilio);
+app.post('/api/twilio', passportConfig.isAuthenticated, strictLimiter, apiController.postTwilio);
 app.get('/api/foursquare', apiController.getFoursquare);
 app.get('/api/tumblr', passportConfig.isAuthenticated, passportConfig.isAuthorized, apiController.getTumblr);
 app.get('/api/facebook', passportConfig.isAuthenticated, passportConfig.isAuthorized, apiController.getFacebook);
@@ -301,16 +317,16 @@ app.get('/api/diagnostics', passportConfig.isAuthenticated, apiController.getDia
  */
 app.get('/ai', aiController.getAi);
 app.get('/ai/openai-moderation', aiController.getOpenAIModeration);
-app.post('/ai/openai-moderation', aiController.postOpenAIModeration);
+app.post('/ai/openai-moderation', aiLimiter, aiController.postOpenAIModeration);
 app.get('/ai/llm-classifier', aiController.getLLMClassifier);
-app.post('/ai/llm-classifier', aiController.postLLMClassifier);
+app.post('/ai/llm-classifier', aiLimiter, aiController.postLLMClassifier);
 app.get('/ai/llm-camera', lusca({ csrf: true }), aiController.getLLMCamera);
 app.post('/ai/llm-camera', strictLimiter, aiController.imageUploadMiddleware, lusca({ csrf: true }), aiController.postLLMCamera);
 app.get('/ai/rag', aiController.getRag);
-app.post('/ai/rag/ingest', aiController.postRagIngest);
-app.post('/ai/rag/ask', aiController.postRagAsk);
+app.post('/ai/rag/ingest', aiHeavyLimiter, aiController.postRagIngest);
+app.post('/ai/rag/ask', aiHeavyLimiter, aiController.postRagAsk);
 app.get('/ai/ai-agent', aiAgentController.getAIAgent);
-app.post('/ai/ai-agent/chat', aiAgentController.postAIAgentChat);
+app.post('/ai/ai-agent/chat', aiLimiter, aiAgentController.postAIAgentChat);
 app.post('/ai/ai-agent/reset', aiAgentController.postAIAgentReset);
 
 /**

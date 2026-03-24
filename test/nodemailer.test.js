@@ -51,10 +51,10 @@ describe('Nodemailer Config', () => {
     expect(flashStub.firstCall.args[1]).to.deep.equal({ msg: 'Email sent successfully' });
   });
 
-  it('should retry with lowered security after self-signed certificate error', async () => {
+  it('should fail closed on self-signed certificate errors', async () => {
     // eslint-disable-next-line global-require
     const nodemailerConfig = require('../config/nodemailer');
-    transporterStub.sendMail.onFirstCall().rejects(new Error('self signed certificate in certificate chain')).onSecondCall().resolves({ messageId: 'test-id' });
+    transporterStub.sendMail.rejects(new Error('self signed certificate in certificate chain'));
 
     const settings = {
       mailOptions: {
@@ -70,12 +70,16 @@ describe('Nodemailer Config', () => {
       errorMsg: 'Failed to send email',
     };
 
-    await nodemailerConfig.sendMail(settings);
+    const result = await nodemailerConfig.sendMail(settings);
 
-    expect(transporterStub.sendMail.calledTwice).to.be.true;
+    expect(transporterStub.sendMail.calledOnce).to.be.true;
+    expect(createTransportStub.calledOnce).to.be.true;
+    expect(createTransportStub.firstCall.args[0].tls).to.equal(undefined);
     expect(flashStub.calledOnce).to.be.true;
-    expect(flashStub.firstCall.args[0]).to.equal('success');
-    expect(flashStub.firstCall.args[1]).to.deep.equal({ msg: 'Email sent successfully' });
+    expect(flashStub.firstCall.args[0]).to.equal('errors');
+    expect(flashStub.firstCall.args[1]).to.deep.equal({ msg: 'Failed to send email' });
+    expect(result).to.be.instanceOf(Error);
+    expect(result.message).to.equal('self signed certificate in certificate chain');
   });
 
   it('should handle general error', async () => {
@@ -105,34 +109,5 @@ describe('Nodemailer Config', () => {
     expect(flashStub.firstCall.args[1]).to.deep.equal({ msg: 'Failed to send email' });
     expect(result).to.be.instanceOf(Error);
     expect(result.message).to.equal('General error');
-  });
-
-  it('should handle retry failure after self-signed certificate error', async () => {
-    // eslint-disable-next-line global-require
-    const nodemailerConfig = require('../config/nodemailer');
-    transporterStub.sendMail.onFirstCall().rejects(new Error('self signed certificate in certificate chain')).onSecondCall().rejects(new Error('Retry failed'));
-
-    const settings = {
-      mailOptions: {
-        to: 'test@example.com',
-        from: 'sender@example.com',
-        subject: 'Test Email',
-        text: 'Test content',
-      },
-      req,
-      successfulType: 'success',
-      successfulMsg: 'Email sent successfully',
-      errorType: 'errors',
-      errorMsg: 'Failed to send email',
-    };
-
-    const result = await nodemailerConfig.sendMail(settings);
-
-    expect(transporterStub.sendMail.calledTwice).to.be.true;
-    expect(flashStub.calledOnce).to.be.true;
-    expect(flashStub.firstCall.args[0]).to.equal('errors');
-    expect(flashStub.firstCall.args[1]).to.deep.equal({ msg: 'Failed to send email' });
-    expect(result).to.be.instanceOf(Error);
-    expect(result.message).to.equal('Retry failed');
   });
 });

@@ -1,6 +1,10 @@
 const logger = require('morgan');
 const Bowser = require('bowser');
 
+const TOKEN_PATH_PATTERNS = [/^\/reset\/[^/?#]+/, /^\/login\/verify\/[^/?#]+/, /^\/account\/verify\/[^/?#]+/];
+
+const SENSITIVE_QUERY_PARAMS = new Set(['token', 'code', 'apiKey']);
+
 // Color definitions for console output
 const colors = {
   red: '\x1b[31m',
@@ -42,6 +46,35 @@ logger.token('parsed-user-agent', (req) => {
 
   return `${osName}/${browserName} v${majorVersion}`;
 });
+
+function redactSensitiveUrl(url) {
+  if (!url) return url;
+
+  let redacted = url;
+  for (const pattern of TOKEN_PATH_PATTERNS) {
+    if (pattern.test(redacted)) {
+      redacted = redacted.replace(pattern, (match) => {
+        const slashIndex = match.lastIndexOf('/');
+        return `${match.slice(0, slashIndex + 1)}[redacted]`;
+      });
+    }
+  }
+
+  const [pathPart, queryString] = redacted.split('?');
+  if (!queryString) return pathPart;
+
+  const params = new URLSearchParams(queryString);
+  for (const key of SENSITIVE_QUERY_PARAMS) {
+    if (params.has(key)) {
+      params.set(key, '[redacted]');
+    }
+  }
+
+  const sanitizedQuery = params.toString();
+  return sanitizedQuery ? `${pathPart}?${sanitizedQuery}` : pathPart;
+}
+
+logger.token('redacted-url', (req) => redactSensitiveUrl(req.originalUrl || req.url));
 
 // Track bytes actually sent
 logger.token('bytes-sent', (req, res) => {
@@ -89,7 +122,7 @@ logger.token('transfer-state', (req, res) => {
 // compliance with GDPR and other privacy regulations.
 // Also using a function so we can test it in our unit tests.
 const getMorganFormat = () =>
-  process.env.NODE_ENV === 'production' ? ':short-date :method :url :colored-status :response-time[0]ms :bytes-sent :transfer-state - :parsed-user-agent' : ':short-date :method :url :colored-status :response-time[0]ms :bytes-sent :transfer-state :remote-addr :parsed-user-agent';
+  process.env.NODE_ENV === 'production' ? ':short-date :method :redacted-url :colored-status :response-time[0]ms :bytes-sent :transfer-state - :parsed-user-agent' : ':short-date :method :redacted-url :colored-status :response-time[0]ms :bytes-sent :transfer-state :remote-addr :parsed-user-agent';
 
 // Set the format once at initialization for the actual middleware so we don't have to evaluate on each call
 const morganFormat = getMorganFormat();
@@ -132,3 +165,4 @@ exports.morganLogger = () => (req, res, next) => {
 
 // Expose for testing
 exports._getMorganFormat = getMorganFormat;
+exports._redactSensitiveUrl = redactSensitiveUrl;

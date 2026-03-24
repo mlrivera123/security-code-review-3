@@ -1,5 +1,6 @@
 const path = require('node:path');
 const { expect } = require('chai');
+const passport = require('passport');
 const sinon = require('sinon');
 const refresh = require('passport-oauth2-refresh');
 const mongoose = require('mongoose');
@@ -10,6 +11,52 @@ const { isAuthorized, _saveOAuth2UserTokens, _handleAuthLogin } = passportModule
 const User = require('../models/User');
 
 describe('Passport Config', () => {
+  describe('LocalStrategy', () => {
+    let findOneStub;
+    const verify = passport._strategy('local')._verify;
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    it('returns a generic failure message when the email does not exist', (done) => {
+      findOneStub = sinon.stub(User, 'findOne').resolves(null);
+
+      verify('missing@example.com', 'password123', (err, user, info) => {
+        expect(err).to.equal(null);
+        expect(user).to.equal(false);
+        expect(info).to.deep.equal({ msg: passportModule.GENERIC_LOGIN_FAILURE });
+        expect(findOneStub.calledOnce).to.equal(true);
+        done();
+      });
+    });
+
+    it('returns the same generic failure message for provider-only accounts', (done) => {
+      findOneStub = sinon.stub(User, 'findOne').resolves({ password: undefined });
+
+      verify('oauth@example.com', 'password123', (err, user, info) => {
+        expect(err).to.equal(null);
+        expect(user).to.equal(false);
+        expect(info).to.deep.equal({ msg: passportModule.GENERIC_LOGIN_FAILURE });
+        done();
+      });
+    });
+
+    it('returns the same generic failure message for bad passwords', (done) => {
+      findOneStub = sinon.stub(User, 'findOne').resolves({
+        password: 'hashed-password',
+        comparePassword: (candidatePassword, cb) => cb(null, false),
+      });
+
+      verify('user@example.com', 'wrong-password', (err, user, info) => {
+        expect(err).to.equal(null);
+        expect(user).to.equal(false);
+        expect(info).to.deep.equal({ msg: passportModule.GENERIC_LOGIN_FAILURE });
+        done();
+      });
+    });
+  });
+
   describe('isAuthorized Middleware', () => {
     let req;
     let res;

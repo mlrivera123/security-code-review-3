@@ -49,6 +49,7 @@ I also tried to make it as **generic** and **reusable** as possible to cover mos
 - [Web Analytics](#web-analytics)
 - [Open Graph](#open-graph)
 - [Project Structure](#project-structure)
+- [Security Hardening Notes](#security-hardening-notes)
 - [List of Packages](#list-of-packages)
 - [Useful Tools and Resources](#useful-tools-and-resources)
 - [Recommended Design Resources](#recommended-design-resources)
@@ -105,6 +106,20 @@ I also tried to make it as **generic** and **reusable** as possible to cover mos
 - Sass stylesheets
 - Bootstrap 5
 - "Go to production" checklist
+
+## Security Hardening Notes
+
+Recent hardening changes and the related regression tests are documented in `SECURITY-HARDENING.md`.
+
+Highlights:
+
+- state-changing account actions moved to CSRF-protected `POST` routes
+- payment and SMS demo routes now require authentication
+- link preview SSRF protections and diagnostics command-execution hardening
+- export path validation, safe preference merging, and fail-closed SMTP certificate handling
+- generic local-login failure responses to reduce account enumeration
+- sensitive token-bearing URLs are redacted from request logs
+- dedicated rate limits for public AI POST endpoints
 
 ## Prerequisites
 

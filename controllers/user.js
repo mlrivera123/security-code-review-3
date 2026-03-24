@@ -415,10 +415,10 @@ exports.postDeleteAccount = async (req, res, next) => {
 };
 
 /**
- * GET /account/unlink/:provider
+ * POST /account/unlink/:provider
  * Unlink OAuth provider.
  */
-exports.getOauthUnlink = async (req, res, next) => {
+exports.postOauthUnlink = async (req, res, next) => {
   try {
     let { provider } = req.params;
     provider = validator.escape(provider);
@@ -560,12 +560,15 @@ exports.getVerifyEmailToken = async (req, res, next) => {
   }
 
   try {
-    if (!req.user.verifyTokenAndIp(req.user.emailVerificationToken, req.ip, 'emailVerification')) {
+    if (!req.user.verifyTokenAndIp(req.params.token, req.ip, 'emailVerification')) {
       req.flash('errors', { msg: 'Invalid or expired verification link.' });
       return res.redirect('/account');
     }
 
     req.user.emailVerified = true;
+    req.user.emailVerificationToken = undefined;
+    req.user.emailVerificationExpires = undefined;
+    req.user.emailVerificationIpHash = undefined;
     await req.user.save();
 
     req.flash('success', { msg: 'Thank you for verifying your email address.' });
@@ -578,10 +581,10 @@ exports.getVerifyEmailToken = async (req, res, next) => {
 };
 
 /**
- * GET /account/verify
- * Verify email address
+ * POST /account/verify
+ * Send email verification link
  */
-exports.getVerifyEmail = async (req, res, next) => {
+exports.postVerifyEmail = async (req, res, next) => {
   if (req.user.emailVerified) {
     req.flash('info', { msg: 'The email address has already been verified.' });
     return res.redirect('/account');
@@ -1145,9 +1148,12 @@ exports.getUserSearch = async (req, res, next) => {
   try {
     const { email } = req.query;
     if (!email) return res.status(400).json({ error: 'email query parameter is required' });
-    const user = await User.findOne({ email }).select('profile.name profile.location profile.website profile.picture');
-    if (!user) return res.json({ found: false });
-    res.json({ found: true, profile: user.profile });
+    if (!validator.isEmail(String(email))) {
+      return res.status(400).json({ error: 'A valid email query parameter is required' });
+    }
+    const normalizedEmail = validator.normalizeEmail(String(email), { gmail_remove_dots: false });
+    const user = await User.exists({ email: { $eq: normalizedEmail.toLowerCase() } });
+    res.json({ found: Boolean(user) });
   } catch (err) {
     next(err);
   }
@@ -1158,16 +1164,25 @@ exports.getUserSearch = async (req, res, next) => {
  * (theme, dashboard layout, notification settings) across sessions.
  */
 function mergePreferences(target, source) {
-  if (typeof source !== 'object' || source === null) return target;
+  if (!isPlainObject(source)) return target;
   for (const key of Object.keys(source)) {
-    if (typeof source[key] === 'object' && source[key] !== null && !Array.isArray(source[key])) {
-      if (typeof target[key] !== 'object' || target[key] === null) target[key] = {};
+    if (isDangerousPreferenceKey(key)) continue;
+    if (isPlainObject(source[key])) {
+      if (!isPlainObject(target[key])) target[key] = {};
       mergePreferences(target[key], source[key]);
     } else {
       target[key] = source[key];
     }
   }
   return target;
+}
+
+function isDangerousPreferenceKey(key) {
+  return key === '__proto__' || key === 'prototype' || key === 'constructor';
+}
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -1206,3 +1221,5 @@ exports.postVerifyApiKey = async (req, res, next) => {
     next(err);
   }
 };
+
+exports._mergePreferences = mergePreferences;

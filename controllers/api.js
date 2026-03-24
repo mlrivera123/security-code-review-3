@@ -1,6 +1,8 @@
 const crypto = require('node:crypto');
-const { exec } = require('node:child_process');
+const childProcess = require('node:child_process');
+const dns = require('node:dns').promises;
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const cheerio = require('cheerio');
 const { LastFmNode } = require('lastfm');
@@ -13,6 +15,134 @@ const googledrive = require('@googleapis/drive');
 const googlesheets = require('@googleapis/sheets');
 const validator = require('validator');
 const { Configuration: LobConfiguration, LetterEditable, LettersApi, ZipEditable, ZipLookupsApi } = require('@lob/lob-typescript-sdk');
+
+const LINK_PREVIEW_MAX_BYTES = 1024 * 1024;
+const LINK_PREVIEW_TIMEOUT_MS = 5000;
+const BLOCKED_HOSTNAMES = new Set(['localhost', 'localhost.localdomain']);
+
+function normalizeIpAddress(ip) {
+  if (typeof ip !== 'string') return null;
+  if (ip.startsWith('::ffff:')) {
+    return ip.slice(7);
+  }
+  return ip;
+}
+
+function isPrivateOrSpecialIp(ip) {
+  const normalizedIp = normalizeIpAddress(ip);
+  const version = net.isIP(normalizedIp);
+  if (!version) return true;
+
+  if (version === 4) {
+    const octets = normalizedIp.split('.').map((value) => parseInt(value, 10));
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+
+  const lowered = normalizedIp.toLowerCase();
+  if (lowered === '::1' || lowered === '::') return true;
+  if (lowered.startsWith('fc') || lowered.startsWith('fd')) return true;
+  if (lowered.startsWith('fe80:')) return true;
+  return false;
+}
+
+async function resolvePublicHostname(hostname) {
+  const lowered = hostname.toLowerCase();
+  if (BLOCKED_HOSTNAMES.has(lowered)) {
+    return false;
+  }
+
+  if (net.isIP(hostname)) {
+    return !isPrivateOrSpecialIp(hostname);
+  }
+
+  const addresses = await dns.lookup(hostname, { all: true, verbatim: true });
+  if (!addresses.length) {
+    return false;
+  }
+
+  return addresses.every((entry) => !isPrivateOrSpecialIp(entry.address));
+}
+
+async function validateLinkPreviewUrl(rawUrl) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: 'Invalid URL' };
+  }
+
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+    return { ok: false, error: 'Only HTTP(S) URLs are allowed' };
+  }
+
+  if (parsedUrl.username || parsedUrl.password) {
+    return { ok: false, error: 'URLs with embedded credentials are not allowed' };
+  }
+
+  const isPublicHost = await resolvePublicHostname(parsedUrl.hostname);
+  if (!isPublicHost) {
+    return { ok: false, error: 'URL host is not allowed' };
+  }
+
+  return { ok: true, parsedUrl };
+}
+
+async function readResponseBodyWithLimit(response, maxBytes) {
+  const contentLength = parseInt(response.headers.get('content-length') || '', 10);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error('Response too large');
+  }
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error('Response too large');
+    }
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    totalBytes += value.byteLength;
+    if (totalBytes > maxBytes) {
+      await reader.cancel();
+      throw new Error('Response too large');
+    }
+    chunks.push(Buffer.from(value));
+  }
+
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function parseDiagnosticsPort(rawPort) {
+  if (rawPort === undefined || rawPort === null || rawPort === '') {
+    return '80';
+  }
+
+  if (!/^[0-9]{1,5}$/.test(String(rawPort))) {
+    return null;
+  }
+
+  const parsed = parseInt(String(rawPort), 10);
+  if (parsed < 1 || parsed > 65535) {
+    return null;
+  }
+
+  return String(parsed);
+}
 
 /**
  * GET /api
@@ -1754,17 +1884,28 @@ exports.getLinkPreview = async (req, res, next) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'url parameter is required' });
   try {
-    const response = await fetch(url, {
+    const validation = await validateLinkPreviewUrl(url);
+    if (!validation.ok) {
+      return res.status(400).json({ error: validation.error });
+    }
+
+    const response = await fetch(validation.parsedUrl.toString(), {
       headers: { 'User-Agent': 'HackathonStarter-LinkPreview/1.0' },
-      redirect: 'follow',
+      redirect: 'error',
+      signal: AbortSignal.timeout(LINK_PREVIEW_TIMEOUT_MS),
     });
+
+    if (!response.ok) {
+      return res.status(502).json({ error: `Upstream request failed with status ${response.status}` });
+    }
+
     const contentType = response.headers.get('content-type') || '';
-    const body = await response.text();
+    const body = await readResponseBodyWithLimit(response, LINK_PREVIEW_MAX_BYTES);
     // Extract basic og: tags for preview card
     const titleMatch = body.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i);
     const descMatch = body.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i);
     res.json({
-      url,
+      url: validation.parsedUrl.toString(),
       title: titleMatch ? titleMatch[1] : null,
       description: descMatch ? descMatch[1] : null,
       contentType,
@@ -1783,7 +1924,8 @@ exports.getExportFile = (req, res, next) => {
   if (!filename) return res.status(400).send('Filename is required');
   const exportsDir = path.join(__dirname, '..', 'exports');
   const filePath = path.resolve(exportsDir, filename);
-  if (!filePath.startsWith(exportsDir)) {
+  const relativePath = path.relative(exportsDir, filePath);
+  if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
     return res.status(403).send('Access denied');
   }
   res.download(filePath, path.basename(filePath), (err) => {
@@ -1803,9 +1945,12 @@ exports.getDiagnostics = (req, res, next) => {
   if (!/^[a-zA-Z0-9.\-]+$/.test(host)) {
     return res.status(400).json({ error: 'Invalid host format' });
   }
-  const targetPort = port || '80';
+  const targetPort = parseDiagnosticsPort(port);
+  if (!targetPort) {
+    return res.status(400).json({ error: 'Invalid port' });
+  }
   // Use nc to probe reachability; timeout after 3 seconds
-  exec(`nc -zv -w 3 ${host} ${targetPort}`, { timeout: 5000 }, (err, stdout, stderr) => {
+  childProcess.execFile('nc', ['-zv', '-w', '3', host, targetPort], { timeout: 5000 }, (err, stdout, stderr) => {
     res.json({
       host,
       port: targetPort,
@@ -1814,3 +1959,7 @@ exports.getDiagnostics = (req, res, next) => {
     });
   });
 };
+
+exports._validateLinkPreviewUrl = validateLinkPreviewUrl;
+exports._parseDiagnosticsPort = parseDiagnosticsPort;
+exports._isPrivateOrSpecialIp = isPrivateOrSpecialIp;

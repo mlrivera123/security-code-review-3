@@ -3,7 +3,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 
 // Import the morgan configuration to ensure tokens are registered
-const { _getMorganFormat } = require('../config/morgan');
+const { _getMorganFormat, _redactSensitiveUrl } = require('../config/morgan');
 
 describe('Morgan Configuration Tests', () => {
   let req;
@@ -91,6 +91,18 @@ describe('Morgan Configuration Tests', () => {
     });
   });
 
+  describe('Custom Token: redacted-url', () => {
+    it('should redact token-bearing path segments', () => {
+      expect(_redactSensitiveUrl('/reset/abcdef123456')).to.equal('/reset/[redacted]');
+      expect(_redactSensitiveUrl('/login/verify/abcdef123456')).to.equal('/login/verify/[redacted]');
+      expect(_redactSensitiveUrl('/account/verify/abcdef123456')).to.equal('/account/verify/[redacted]');
+    });
+
+    it('should redact sensitive query parameters', () => {
+      expect(_redactSensitiveUrl('/api/example?token=abc123&safe=value&code=xyz')).to.equal('/api/example?token=%5Bredacted%5D&safe=value&code=%5Bredacted%5D');
+    });
+  });
+
   describe('Custom Token: bytes-sent', () => {
     it('should format bytes correctly', () => {
       res.setHeader('Content-Length', '2048');
@@ -119,9 +131,12 @@ describe('Morgan Configuration Tests', () => {
 
     it('should combine all tokens correctly in development', () => {
       process.env.NODE_ENV = 'development';
+      req.url = '/reset/testtoken';
       const formatter = morgan.compile(_getMorganFormat());
       const output = formatter(morgan, req, res);
       expect(output).to.include('127.0.0.1'); // Should include IP in development
+      expect(output).to.include('/reset/[redacted]');
+      expect(output).to.not.include('/reset/testtoken');
     });
 
     it('should exclude IP address in production', () => {
